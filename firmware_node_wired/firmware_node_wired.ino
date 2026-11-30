@@ -1,19 +1,22 @@
 /*
- * NODE TRẠM ĐẦU GIƯỜNG (WIRED SENSOR NODE) - 100% WI-FI LAN, KHÔNG CLOUD
+ * NODE MẠCH CẢM BIẾN CÓ DÂY / ESP CHÍNH (GATEWAY ESP-NOW + LOCAL MQTT)
  * - Sensor có dây: MAX30102 (I2C 0x57) đo nhịp tim (BPM) và SpO2
- * - Màn hình OLED 0.96" I2C SSD1315 128x64 (0x3C): chung bus SDA=21,
- * SCL=22, 3.3V, GND
- * - Actuator: còi 5V (GPIO25 qua transistor) kêu 1 tiếng khi đo xong
- * - Mỗi lần đo hợp lệ hiển thị ngay lên OLED tại giường & gửi về Local MQTT
- * Broker trên PC Y tá
+ * - Màn hình OLED 0.96" I2C SSD1315 128x64 (0x3C): chung bus SDA=21, SCL=22
+ * - Actuator: còi 5V (GPIO25 qua transistor 2N2222) kêu bíp khi đo xong
+ * - Gateway ESP-NOW: tiếp nhận không dây dữ liệu té ngã / trạng thái / lỗi phần cứng
+ *   từ ESP phụ (Đai đeo) và chuyển tiếp toàn bộ lên Local MQTT Broker -> Web Dashboard,
+ *   đồng thời chuyển ngược lệnh BUZZER_OFF từ Bác sĩ xuống Đai đeo.
  */
 
 #include "MAX30105.h"
 #include "OledSSD1315.h"
 #include "PubSubClient.h"
+#include "espnow_protocol.h"
 #include "spo2_algorithm.h"
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 
 #if __has_include("wifi_config.h")
 #include "wifi_config.h"
@@ -30,6 +33,30 @@ const int mqtt_port = 1883;
 
 const char *mqtt_topic_vitals = "elderly/node_wired/vitals";
 const char *mqtt_topic_health = "elderly/system/node_health";
+const char *mqtt_topic_fall   = "elderly/node_wireless/fall";
+const char *mqtt_topic_cmd    = "elderly/actuator/buzzer_control";
+
+portMUX_TYPE espnowMux = portMUX_INITIALIZER_UNLOCKED;
+uint8_t beltMac[6] = {0};
+bool beltMacKnown = false;
+bool espNowReady = false;
+
+volatile bool hasDiscoverReq = false;
+uint8_t discoverSrcMac[6] = {0};
+volatile bool hasPendingFallPkt = false;
+EspNowPacket pendingFallPkt;
+volatile bool hasPendingSafePkt = false;
+EspNowPacket pendingSafePkt;
+volatile bool hasPendingBeltHealth = false;
+EspNowPacket pendingBeltHealth;
+volatile bool hasPendingAckToBelt = false;
+volatile uint16_t pendingAckSeq = 0;
+
+char pendingCmdToBelt[24] = {0};
+int beltCmdRetriesLeft = 0;
+unsigned long lastBeltCmdSentMs = 0;
+uint16_t masterCmdSeq = 1;
+unsigned long lastBeltPacketMs = 0;
 
 #define BUZZER_PIN 25
 #define I2C_SDA 21
@@ -186,11 +213,19 @@ void initMAX30102() {
   }
 }
 
+void serviceGateway();
+
 bool readSample(uint32_t &red, uint32_t &ir, unsigned long timeoutMs) {
   unsigned long t0 = millis();
+  unsigned long lastGw = t0;
   while (particleSensor.available() == 0) {
     particleSensor.check();
-    if (millis() - t0 > timeoutMs)
+    unsigned long now = millis();
+    if (now - lastGw >= 5) {
+      lastGw = now;
+      serviceGateway();
+    }
+    if (now - t0 > timeoutMs)
       return false;
     delay(1);
   }
@@ -252,8 +287,8 @@ bool measureVitals(int &bpm, int &spo2) {
       Serial.println("⚠️ Ngón tay bị nhấc ra trong lúc ổn định.");
       return false;
     }
-    if (s % 10 == 0)
-      mqttClient.loop();
+    if (s % 5 == 0)
+      serviceGateway();
   }
 
   int validBpms[MAX_WINDOWS];
@@ -275,8 +310,8 @@ bool measureVitals(int &bpm, int &spo2) {
       redBuffer[pos] = r;
       irBuffer[pos] = i;
       pos++;
-      if (pos % SLIDE_SAMPLES == 0)
-        mqttClient.loop();
+      if (pos % 5 == 0)
+        serviceGateway();
     }
 
     if (isWindowStable()) {
@@ -382,6 +417,237 @@ void publishBedsideHealth(const char *status, const char *errCode,
   mqttClient.publish(mqtt_topic_health, payload.c_str());
 }
 
+// ================= GATEWAY ESP-NOW (NHẬN TỪ ĐAI LƯNG -> ĐẨY MQTT) =================
+bool ensureBeltPeer(const uint8_t *mac) {
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = 0; // Luôn dùng đúng kênh Wi-Fi STA hiện tại của ESP chính
+  peerInfo.ifidx = WIFI_IF_STA;
+  peerInfo.encrypt = false;
+  if (esp_now_is_peer_exist(mac)) {
+    return (esp_now_mod_peer(&peerInfo) == ESP_OK);
+  }
+  return (esp_now_add_peer(&peerInfo) == ESP_OK);
+}
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 0)
+void onEspNowSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
+  (void)tx_info;
+  (void)status;
+}
+#else
+void onEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  (void)mac_addr;
+  (void)status;
+}
+#endif
+
+void handleEspNowPacket(const uint8_t *srcMac, const uint8_t *incomingData, int len) {
+  if (!srcMac || !incomingData || len != (int)sizeof(EspNowPacket)) return;
+  EspNowPacket pkt;
+  memcpy(&pkt, incomingData, sizeof(EspNowPacket));
+  if (pkt.magic != ESPNOW_MAGIC) return;
+
+  portENTER_CRITICAL(&espnowMux);
+  if (pkt.type == MSG_DISCOVER_REQ) {
+    memcpy(discoverSrcMac, srcMac, 6);
+    hasDiscoverReq = true;
+  } else if (pkt.type == MSG_BELT_TELEMETRY) {
+    memcpy(beltMac, srcMac, 6);
+    beltMacKnown = true;
+    lastBeltPacketMs = millis();
+    if (pkt.is_fallen) {
+      pendingFallPkt = pkt;
+      hasPendingFallPkt = true;
+    } else {
+      pendingSafePkt = pkt;
+      hasPendingSafePkt = true;
+    }
+    pendingAckSeq = pkt.seq;
+    hasPendingAckToBelt = true;
+  } else if (pkt.type == MSG_BELT_HEALTH) {
+    memcpy(beltMac, srcMac, 6);
+    beltMacKnown = true;
+    lastBeltPacketMs = millis();
+    pendingBeltHealth = pkt;
+    hasPendingBeltHealth = true;
+  }
+  portEXIT_CRITICAL(&espnowMux);
+}
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+  handleEspNowPacket(info ? info->src_addr : nullptr, incomingData, len);
+}
+#else
+void onEspNowRecv(const uint8_t *srcMac, const uint8_t *incomingData, int len) {
+  handleEspNowPacket(srcMac, incomingData, len);
+}
+#endif
+
+void initEspNowGateway() {
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("❌ [ESP-NOW Gateway] Lỗi khởi tạo ESP-NOW!");
+    espNowReady = false;
+    return;
+  }
+  esp_now_register_send_cb(onEspNowSent);
+  esp_now_register_recv_cb(onEspNowRecv);
+  espNowReady = true;
+  Serial.printf("✅ [ESP-NOW Gateway] Sẵn sàng nhận dữ liệu Đai lưng | MAC: %s | Kênh Wi-Fi: %d\n",
+                WiFi.macAddress().c_str(), WiFi.channel());
+}
+
+void mqttCallback(char *topic, byte *payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  if (strcmp(topic, mqtt_topic_cmd) == 0) {
+    if (msg.indexOf("BUZZER_OFF") >= 0) {
+      strncpy(pendingCmdToBelt, "BUZZER_OFF", sizeof(pendingCmdToBelt) - 1);
+      pendingCmdToBelt[sizeof(pendingCmdToBelt) - 1] = '\0';
+      beltCmdRetriesLeft = 5;
+      lastBeltCmdSentMs = 0;
+      Serial.println("🔇 [Gateway MQTT -> ESP-NOW] Xếp hàng lệnh BUZZER_OFF gửi xuống Đai lưng");
+    } else if (msg.indexOf("BUZZER_ON") >= 0 && msg.indexOf("FALL_ALERT_TRIGGER") < 0) {
+      strncpy(pendingCmdToBelt, "BUZZER_ON", sizeof(pendingCmdToBelt) - 1);
+      pendingCmdToBelt[sizeof(pendingCmdToBelt) - 1] = '\0';
+      beltCmdRetriesLeft = 3;
+      lastBeltCmdSentMs = 0;
+    }
+  }
+}
+
+void publishForwardedBeltTelemetry(const EspNowPacket &pkt) {
+  if (!mqttClient.connected()) return;
+  char stateBuf[28];
+  strncpy(stateBuf, pkt.state_desc, sizeof(stateBuf) - 1);
+  stateBuf[sizeof(stateBuf) - 1] = '\0';
+  if (stateBuf[0] == '\0') {
+    strcpy(stateBuf, pkt.is_fallen ? "TE NGA NGUY HIEM" : "DUNG / NGOI YEN");
+  }
+
+  String payload = "{";
+  payload += "\"gateway_id\":\"ESP32_BEDSIDE_GATEWAY\",";
+  payload += "\"via\":\"ESP_NOW\",";
+  payload += "\"status\":\"" + String(pkt.is_fallen ? "FALL_DETECTED" : "SAFE") + "\",";
+  payload += "\"impact_g\":" + String(pkt.impact_g, 2) + ",";
+  payload += "\"tilt_angle\":" + String(pkt.tilt_angle, 1) + ",";
+  payload += "\"ai_score\":" + String(pkt.ai_score, 2) + ",";
+  payload += "\"state_desc\":\"" + String(stateBuf) + "\",";
+  payload += "\"buzzer\":" + String(pkt.buzzer_on ? "true" : "false");
+  payload += "}";
+
+  if (mqttClient.publish(mqtt_topic_fall, payload.c_str())) {
+    if (pkt.is_fallen) {
+      Serial.println("🚨 [Gateway ESP-NOW -> MQTT] Đã chuyển tiếp CẢNH BÁO TÉ NGÃ lên Web!");
+    }
+  }
+}
+
+void publishForwardedBeltHealth(const EspNowPacket &pkt) {
+  if (!mqttClient.connected()) return;
+  char st[24], ec[28], dt[64];
+  strncpy(st, pkt.state_desc, sizeof(st) - 1); st[sizeof(st) - 1] = '\0';
+  strncpy(ec, pkt.error_code, sizeof(ec) - 1); ec[sizeof(ec) - 1] = '\0';
+  strncpy(dt, pkt.detail, sizeof(dt) - 1); dt[sizeof(dt) - 1] = '\0';
+
+  String payload = "{\"node\":\"BELT_NODE\",\"via\":\"ESP_NOW\",\"status\":\"";
+  payload += (st[0] ? st : "OK");
+  payload += "\",\"error_code\":\"";
+  payload += (ec[0] ? ec : "NONE");
+  payload += "\",\"detail\":\"";
+  payload += dt;
+  payload += "\"}";
+  mqttClient.publish(mqtt_topic_health, payload.c_str());
+}
+
+void serviceGateway() {
+  if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+    mqttClient.loop();
+  }
+  if (!espNowReady) return;
+
+  if (hasDiscoverReq) {
+    uint8_t src[6];
+    portENTER_CRITICAL(&espnowMux);
+    memcpy(src, discoverSrcMac, 6);
+    hasDiscoverReq = false;
+    memcpy(beltMac, src, 6);
+    beltMacKnown = true;
+    portEXIT_CRITICAL(&espnowMux);
+
+    ensureBeltPeer(src);
+    EspNowPacket ack = {};
+    ack.magic = ESPNOW_MAGIC;
+    ack.type = MSG_DISCOVER_ACK;
+    ack.channel = (uint8_t)WiFi.channel();
+    esp_now_send(src, (const uint8_t *)&ack, sizeof(ack));
+    Serial.printf("🤝 [ESP-NOW Gateway] Đã ghép nối Đai lưng %02X:%02X:%02X:%02X:%02X:%02X (kênh %u)\n",
+                  src[0], src[1], src[2], src[3], src[4], src[5], ack.channel);
+  }
+
+  if (hasPendingAckToBelt && beltMacKnown) {
+    uint8_t dst[6];
+    uint16_t seqVal;
+    portENTER_CRITICAL(&espnowMux);
+    memcpy(dst, beltMac, 6);
+    seqVal = pendingAckSeq;
+    hasPendingAckToBelt = false;
+    portEXIT_CRITICAL(&espnowMux);
+
+    ensureBeltPeer(dst);
+    EspNowPacket ack = {};
+    ack.magic = ESPNOW_MAGIC;
+    ack.type = MSG_MASTER_ACK;
+    ack.seq = seqVal;
+    esp_now_send(dst, (const uint8_t *)&ack, sizeof(ack));
+  }
+
+  if (hasPendingFallPkt && mqttClient.connected()) {
+    EspNowPacket pkt;
+    portENTER_CRITICAL(&espnowMux);
+    pkt = pendingFallPkt;
+    hasPendingFallPkt = false;
+    portEXIT_CRITICAL(&espnowMux);
+    publishForwardedBeltTelemetry(pkt);
+  }
+
+  if (hasPendingSafePkt && mqttClient.connected()) {
+    EspNowPacket pkt;
+    portENTER_CRITICAL(&espnowMux);
+    pkt = pendingSafePkt;
+    hasPendingSafePkt = false;
+    portEXIT_CRITICAL(&espnowMux);
+    publishForwardedBeltTelemetry(pkt);
+  }
+
+  if (hasPendingBeltHealth && mqttClient.connected()) {
+    EspNowPacket pkt;
+    portENTER_CRITICAL(&espnowMux);
+    pkt = pendingBeltHealth;
+    hasPendingBeltHealth = false;
+    portEXIT_CRITICAL(&espnowMux);
+    publishForwardedBeltHealth(pkt);
+  }
+
+  if (beltCmdRetriesLeft > 0 && beltMacKnown && (millis() - lastBeltCmdSentMs >= 150)) {
+    lastBeltCmdSentMs = millis();
+    beltCmdRetriesLeft--;
+    uint8_t dst[6];
+    portENTER_CRITICAL(&espnowMux);
+    memcpy(dst, beltMac, 6);
+    portEXIT_CRITICAL(&espnowMux);
+
+    ensureBeltPeer(dst);
+    EspNowPacket cmd = {};
+    cmd.magic = ESPNOW_MAGIC;
+    cmd.type = MSG_MASTER_CMD;
+    cmd.seq = ++masterCmdSeq;
+    strncpy(cmd.detail, pendingCmdToBelt, sizeof(cmd.detail) - 1);
+    esp_now_send(dst, (const uint8_t *)&cmd, sizeof(cmd));
+  }
+}
+
 void reconnectMQTT() {
   static unsigned long lastReconnect = 0;
   if (millis() - lastReconnect < 5000)
@@ -389,9 +655,10 @@ void reconnectMQTT() {
   lastReconnect = millis();
   String clientId = "ESP32_Bedside_" + String(random(0xffff), HEX);
   if (mqttClient.connect(clientId.c_str())) {
-    Serial.println("✅ [MQTT] Đã kết nối Local Broker trên PC Y tá!");
+    Serial.println("✅ [MQTT] ESP chính (Trạm đầu giường) đã kết nối Local Broker!");
+    mqttClient.subscribe(mqtt_topic_cmd);
     if (max30102_ready) {
-      publishBedsideHealth("OK", "NONE", "MAX30102 0x57 san sang", true);
+      publishBedsideHealth("OK", "NONE", "MAX30102 0x57 & Gateway ESP-NOW san sang", true);
       lastReportedMaxOk = true;
     } else {
       publishBedsideHealth("ERROR", "MAX30102_NOT_FOUND",
@@ -456,7 +723,10 @@ void setup() {
     Serial.println("\n⚠️ Chưa kết nối được Wi-Fi LAN, sẽ tự thử lại trong nền.");
   }
 
+  mqttClient.setBufferSize(512);
   mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setCallback(mqttCallback);
+  initEspNowGateway();
 
   Wire.beginTransmission(0x57);
   if (Wire.endTransmission() == 0) {
@@ -477,11 +747,11 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!mqttClient.connected())
       reconnectMQTT();
-    mqttClient.loop();
     if (publishPendingVitals() && hasLastResult) {
       renderOledScreen(OLED_RESULT, true);
     }
   }
+  serviceGateway();
 
   if (!oled.isReady() && millis() - lastOledRetry > 5000) {
     lastOledRetry = millis();
@@ -516,7 +786,8 @@ void loop() {
         lastReportedMaxOk = true;
       }
     }
-    delay(50);
+    serviceGateway();
+    delay(10);
     return;
   }
 

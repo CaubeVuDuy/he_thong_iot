@@ -177,6 +177,7 @@ function recordLoginAttempt({ accountNumber, gmail, role, status, detail, ip }) 
 let latestVitals = { bpm: null, spo2: null, updated_at: null };
 let currentFallStatus = 'SAFE';
 let buzzerState = 'OFF';
+let fallResetCooldownUntil = 0;
 let lastFallEvent = null;
 let latestBelt = null;
 let lastValidImpactG = null;
@@ -191,13 +192,15 @@ let mqttClient = null;
 
 // Cấu hình AI Worker Python (YOLOv8/11 chạy trên GPU laptop khi có té ngã)
 const YOLO_WORKER_URL = process.env.YOLO_WORKER_URL || 'http://127.0.0.1:8001';
-const YOLO_INFER_COOLDOWN_MS = 90;
+const YOLO_INFER_COOLDOWN_MS = 70;
 let yoloInferInFlight = false;
 let lastYoloInferAt = 0;
 let activeFallEventId = null;
 let activeFallPhotoFilename = null;
 let activeFallBestConf = 0;
 let lastAnnotatedSaveAt = 0;
+let pendingInitialFallPhoto = false;
+let lockedFallTrack = null;
 let latestYoloState = {
     active: false,
     workerOnline: false,
@@ -210,11 +213,104 @@ let latestYoloState = {
     error: null
 };
 
+function computeBoxIoU(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return 0;
+    const ix1 = Math.max(a[0], b[0]);
+    const iy1 = Math.max(a[1], b[1]);
+    const ix2 = Math.min(a[2], b[2]);
+    const iy2 = Math.min(a[3], b[3]);
+    if (ix2 <= ix1 || iy2 <= iy1) return 0;
+    const inter = (ix2 - ix1) * (iy2 - iy1);
+    const areaA = Math.max(1e-6, (a[2] - a[0]) * (a[3] - a[1]));
+    const areaB = Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+    return inter / (areaA + areaB - inter);
+}
+
+function computeBoxCenterDist(a, b) {
+    const ax = (a[0] + a[2]) * 0.5;
+    const ay = (a[1] + a[3]) * 0.5;
+    const bx = (b[0] + b[2]) * 0.5;
+    const by = (b[1] + b[3]) * 0.5;
+    return Math.hypot(ax - bx, ay - by);
+}
+
+// Giữ bám liên tục khung bounding box trong suốt cảnh báo té ngã (EMA + chống nhấp nháy khi rớt khung)
+function updateStickyFallTrack(dets, imgW, imgH) {
+    const fallDets = dets.filter((d) => d && d.is_fall && Array.isArray(d.bbox_norm));
+    let matched = null;
+
+    if (fallDets.length > 0) {
+        if (lockedFallTrack) {
+            let bestScore = -1;
+            for (const d of fallDets) {
+                const iou = computeBoxIoU(lockedFallTrack.bbox_norm, d.bbox_norm);
+                const dist = computeBoxCenterDist(lockedFallTrack.bbox_norm, d.bbox_norm);
+                const score = iou * 2.0 + Math.max(0, 1 - dist * 2) + (Number(d.confidence) || 0) * 0.5;
+                if (score > bestScore) {
+                    bestScore = score;
+                    matched = d;
+                }
+            }
+        } else {
+            matched = fallDets[0];
+        }
+    } else if (lockedFallTrack) {
+        // Khi người ngã xoay người nhẹ khiến YOLO tạm đổi nhãn sang sitting/standing ở cùng vị trí
+        let bestOverlap = 0;
+        for (const d of dets) {
+            if (!d || !Array.isArray(d.bbox_norm)) continue;
+            const iou = computeBoxIoU(lockedFallTrack.bbox_norm, d.bbox_norm);
+            const dist = computeBoxCenterDist(lockedFallTrack.bbox_norm, d.bbox_norm);
+            if ((iou >= 0.25 || dist <= 0.22) && iou >= bestOverlap) {
+                bestOverlap = iou;
+                matched = d;
+            }
+        }
+    }
+
+    if (matched) {
+        const raw = matched.bbox_norm;
+        const smooth = lockedFallTrack
+            ? [
+                lockedFallTrack.bbox_norm[0] * 0.35 + raw[0] * 0.65,
+                lockedFallTrack.bbox_norm[1] * 0.35 + raw[1] * 0.65,
+                lockedFallTrack.bbox_norm[2] * 0.35 + raw[2] * 0.65,
+                lockedFallTrack.bbox_norm[3] * 0.35 + raw[3] * 0.65
+            ]
+            : [...raw];
+        lockedFallTrack = {
+            class_id: matched.class_id ?? 0,
+            label: 'fallen',
+            is_fall: true,
+            tracked: !matched.is_fall,
+            confidence: matched.confidence ?? lockedFallTrack?.confidence ?? 0.5,
+            bbox_norm: smooth,
+            bbox: [
+                Math.round(smooth[0] * (imgW || 640)),
+                Math.round(smooth[1] * (imgH || 480)),
+                Math.round(smooth[2] * (imgW || 640)),
+                Math.round(smooth[3] * (imgH || 480))
+            ],
+            lastMatchedAt: Date.now()
+        };
+    }
+
+    if (lockedFallTrack) {
+        return [{
+            ...lockedFallTrack,
+            tracked: !matched || !matched.is_fall
+        }];
+    }
+    return [];
+}
+
 function resetYoloState() {
     activeFallEventId = null;
     activeFallPhotoFilename = null;
     activeFallBestConf = 0;
     lastAnnotatedSaveAt = 0;
+    pendingInitialFallPhoto = false;
+    lockedFallTrack = null;
     latestYoloState = {
         active: false,
         workerOnline: latestYoloState.workerOnline,
@@ -238,7 +334,9 @@ function triggerYoloDetect(jpegBuf, force = false, targetFilename = null, target
     yoloInferInFlight = true;
     lastYoloInferAt = now;
 
-    const targetUrl = new URL('/detect?conf=0.35&annotate=true', YOLO_WORKER_URL);
+    // Hạ ngưỡng nhẹ khi đã khóa mục tiêu để bám liên tục không bị rớt khung
+    const reqConf = lockedFallTrack ? '0.18' : '0.28';
+    const targetUrl = new URL(`/detect?conf=${reqConf}&annotate=true`, YOLO_WORKER_URL);
     const reqYolo = http.request(
         targetUrl,
         {
@@ -270,21 +368,24 @@ function triggerYoloDetect(jpegBuf, force = false, targetFilename = null, target
                 }
                 try {
                     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-                    const dets = Array.isArray(parsed.detections) ? parsed.detections : [];
+                    const rawDets = Array.isArray(parsed.detections) ? parsed.detections : [];
+                    const imgW = parsed.image_width || latestYoloState.imageWidth || 640;
+                    const imgH = parsed.image_height || latestYoloState.imageHeight || 480;
+                    const trackedDets = updateStickyFallTrack(rawDets, imgW, imgH);
                     latestYoloState = {
                         active: Boolean(cameraAutoLive),
                         workerOnline: true,
-                        fallDetected: Boolean(parsed.fall_detected),
+                        fallDetected: Boolean(parsed.fall_detected || trackedDets.length > 0),
                         inferenceMs: parsed.inference_ms ?? null,
-                        imageWidth: parsed.image_width || 0,
-                        imageHeight: parsed.image_height || 0,
-                        detections: dets,
+                        imageWidth: imgW,
+                        imageHeight: imgH,
+                        detections: trackedDets,
                         updatedAt: Date.now(),
                         error: null
                     };
 
                     if (parsed.fall_detected && parsed.annotated_jpeg_b64) {
-                        const fallDets = dets.filter((d) => d && d.is_fall);
+                        const fallDets = rawDets.filter((d) => d && d.is_fall);
                         const maxFallConf = fallDets.reduce((acc, d) => Math.max(acc, Number(d.confidence) || 0), 0);
                         const nowMs = Date.now();
                         const shouldSaveAnnotated = Boolean(
@@ -336,7 +437,6 @@ function triggerYoloDetect(jpegBuf, force = false, targetFilename = null, target
             ...latestYoloState,
             active: Boolean(cameraAutoLive),
             workerOnline: false,
-            detections: [],
             error: `Chưa kết nối YOLO Worker (${err.message})`
         };
     });
@@ -373,7 +473,12 @@ function parseStreamFrames(chunk) {
         latestStreamJpeg = Buffer.from(streamParseBuf.subarray(bodyStart, bodyStart + len));
         streamParseBuf = streamParseBuf.subarray(bodyStart + len);
         if (cameraAutoLive) {
-            triggerYoloDetect(latestStreamJpeg, false);
+            if (pendingInitialFallPhoto) {
+                pendingInitialFallPhoto = false;
+                saveJpegBuffer(Buffer.from(latestStreamJpeg), 'fall', activeFallEventId, () => {});
+            } else {
+                triggerYoloDetect(latestStreamJpeg, false);
+            }
         }
     }
 }
@@ -676,6 +781,9 @@ async function startMqttBroker() {
                 }
 
                 if (isFallMsg) {
+                    if (Date.now() < fallResetCooldownUntil) {
+                        return;
+                    }
                     const wasAlreadyFallen = (currentFallStatus === 'FALL_DETECTED');
                     console.log(`🚨 [${nowStr}] [CẢNH BÁO TÉ NGÃ TỪ ĐAI LƯNG]:`, payload);
                     currentFallStatus = 'FALL_DETECTED';
@@ -701,19 +809,28 @@ async function startMqttBroker() {
                         activeFallPhotoFilename = null;
                         activeFallBestConf = 0;
                         lastAnnotatedSaveAt = 0;
+                        lockedFallTrack = null;
+                        cameraAutoLive = true;
+                        ensureUpstreamCamStream();
                         db.run(
                             `INSERT INTO fall_events (timestamp, impact_g, tilt_angle, ai_score, source) VALUES (?, ?, ?, ?, ?)`,
                             [formatLocalDateTime(new Date()), latestBelt.impact_g, latestBelt.tilt_angle, latestBelt.ai_score, 'WIRELESS_MPU6050'],
                             function (err) {
                                 const newId = err ? null : this.lastID;
                                 activeFallEventId = newId;
-                                captureRoomPhoto('fall', newId).finally(() => {
-                                    cameraAutoLive = true;
-                                });
+                                pendingInitialFallPhoto = true;
+                                // Nếu sau 1.2s stream chưa cung cấp khung đầu tiên, dự phòng chụp qua /capture
+                                setTimeout(() => {
+                                    if (pendingInitialFallPhoto && currentFallStatus === 'FALL_DETECTED') {
+                                        pendingInitialFallPhoto = false;
+                                        captureRoomPhoto('fall', newId);
+                                    }
+                                }, 1200);
                             }
                         );
                     } else {
                         cameraAutoLive = true;
+                        ensureUpstreamCamStream();
                     }
 
                     mqttClient.publish('elderly/actuator/buzzer_control', JSON.stringify({
@@ -1211,7 +1328,7 @@ app.get('/api/camera/stream', requireAuth(['DOCTOR']), (req, res) => {
 
     req.on('close', () => {
         streamClients.delete(res);
-        if (streamClients.size === 0) {
+        if (streamClients.size === 0 && !cameraAutoLive) {
             stopUpstreamCamStream();
         }
     });
@@ -1305,8 +1422,10 @@ app.post('/api/actuator/buzzer', requireAuth(['DOCTOR']), (req, res) => {
     if (command === 'BUZZER_OFF') {
         currentFallStatus = 'SAFE';
         buzzerState = 'OFF';
+        fallResetCooldownUntil = Date.now() + 3000;
         cameraAutoLive = false;
         resetYoloState();
+        // Chỉ tắt luồng upstream khi không còn trình duyệt nào đang bật xem Live thủ công
         if (streamClients.size === 0 && upstreamCamReq) {
             stopUpstreamCamStream();
         }
@@ -1342,15 +1461,22 @@ app.post('/api/simulate', requireAuth(['DOCTOR']), (req, res) => {
         activeFallPhotoFilename = null;
         activeFallBestConf = 0;
         lastAnnotatedSaveAt = 0;
+        lockedFallTrack = null;
+        cameraAutoLive = true;
+        ensureUpstreamCamStream();
         db.run(
             `INSERT INTO fall_events (timestamp, impact_g, tilt_angle, ai_score, source) VALUES (?, ?, ?, ?, ?)`,
             [formatLocalDateTime(new Date()), impact, 65.5, aiConf, 'SIMULATED_WIRELESS'],
             function (err) {
                 const newId = err ? null : this.lastID;
                 activeFallEventId = newId;
-                captureRoomPhoto('fall', newId).finally(() => {
-                    cameraAutoLive = true;
-                });
+                pendingInitialFallPhoto = true;
+                setTimeout(() => {
+                    if (pendingInitialFallPhoto && currentFallStatus === 'FALL_DETECTED') {
+                        pendingInitialFallPhoto = false;
+                        captureRoomPhoto('fall', newId);
+                    }
+                }, 1200);
             }
         );
         if (mqttClient) mqttClient.publish('elderly/actuator/buzzer_control', JSON.stringify({ command: 'BUZZER_ON' }));

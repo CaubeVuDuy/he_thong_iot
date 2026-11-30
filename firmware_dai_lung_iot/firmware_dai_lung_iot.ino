@@ -1,40 +1,50 @@
 /*
  * =========================================================================
- * FIRMWARE ĐAI LƯNG IoT VIỆN DƯỠNG LÃO (KHÔNG CLOUD - 100% LOCAL LAN)
- * - Thừa hưởng thuật toán MPU6050 + AI TinyML từ Đồ án chuyên ngành
- * - Loại bỏ hoàn toàn Render Cloud HTTPS
- * - Tích hợp Local MQTT Broker (172.20.10.11:1883) kết nối tức thì về Web Y tá & Trạm giường
+ * FIRMWARE ĐAI LƯNG IoT VIỆN DƯỠNG LÃO (ESP PHỤ - TRUYỀN ESP-NOW TỚI ESP CHÍNH)
+ * - MPU6050 (Software I2C chống treo bus) + Động học 3D + MLP TinyML (Edge
+ * Impulse)
+ * - Gửi dữ liệu té ngã / trạng thái vận động / chẩn đoán cảm biến qua ESP-NOW
+ *   tới ESP32 Mạch đầu giường (ESP chính / Gateway) để chuyển tiếp về Local
+ * MQTT -> Web
+ * - Tự động dò kênh Wi-Fi & ghép nối MAC với ESP chính (không cần nhập MAC thủ
+ * công)
+ * - Nhận ngược lệnh BUZZER_OFF từ Bác sĩ qua ESP chính để tắt còi & đặt lại
+ * trạng thái
  * =========================================================================
  */
 
+#include "espnow_protocol.h"
 #include <WiFi.h>
+#include <esp_now.h>
 #include <esp_wifi.h>
-#include "PubSubClient.h"
 #include <te_nga_inferencing.h>
 
-#if __has_include("wifi_config.h")
-#include "wifi_config.h"
-#else
-#define WIFI_SSID_CFG     "YOUR_WIFI_SSID"
-#define WIFI_PASS_CFG     "YOUR_WIFI_PASSWORD"
-#define SERVER_IP_CFG     "172.20.10.11"
-#endif
+// === CẤU HÌNH ESP-NOW (ESP PHỤ -> ESP CHÍNH ĐẦU GIƯỜNG) ===
+static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+portMUX_TYPE espnowMux = portMUX_INITIALIZER_UNLOCKED;
 
-const char *WIFI_STA_SSID = WIFI_SSID_CFG;
-const char *WIFI_STA_PASS = WIFI_PASS_CFG;
-const char *MQTT_SERVER   = SERVER_IP_CFG;
-const int   MQTT_PORT     = 1883;
+uint8_t masterMac[6] = {0};
+uint8_t masterChannel = 1;
+bool masterPaired = false;
+uint16_t txSeq = 1;
+uint16_t pendingFallSeq = 0;
+int consecutiveSendFails = 0;
+unsigned long lastRescanAttempt = 0;
+unsigned long lastFallRetryMs = 0;
 
-const char *MQTT_TOPIC_FALL   = "elderly/node_wireless/fall";
-const char *MQTT_TOPIC_CMD    = "elderly/actuator/buzzer_control";
-const char *MQTT_TOPIC_HEALTH = "elderly/system/node_health";
-
-WiFiClient espClient;
-PubSubClient mqttClient(espClient);
+volatile bool gotDiscoverAck = false;
+uint8_t discoveredMac[6] = {0};
+volatile uint8_t discoveredChannel = 1;
+volatile bool gotMasterAck = false;
+volatile uint16_t lastAckedSeq = 0;
+volatile bool gotMasterCmd = false;
+char pendingMasterCmd[24] = {0};
+volatile bool lastTxCallbackDone = false;
+volatile bool lastTxOk = false;
 
 // === CHÂN PHẦN CỨNG NGOẠI VI (CHUẨN THEO MẠCH ĐAI LƯNG THỰC TẾ) ===
 #define BUZZER_PIN 4
-#define LED_PIN    2
+#define LED_PIN 2
 
 int mpu_addr = 0x68;
 int sda_pin = 22;
@@ -102,18 +112,18 @@ inline void sclLow() {
   digitalWrite(scl_pin, LOW);
   pinMode(scl_pin, OUTPUT);
 }
-inline void i2cDelay() { delayMicroseconds(5); }
+inline void i2cDelay() { delayMicroseconds(10); }
 
 void swI2cBusRecover() {
   sdaHigh();
   sclHigh();
-  delayMicroseconds(5);
+  delayMicroseconds(10);
   if (digitalRead(sda_pin) == LOW) {
     for (int i = 0; i < 9; i++) {
       sclLow();
-      delayMicroseconds(5);
+      delayMicroseconds(10);
       sclHigh();
-      delayMicroseconds(5);
+      delayMicroseconds(10);
       if (digitalRead(sda_pin) == HIGH)
         break;
     }
@@ -145,19 +155,19 @@ bool swI2cWriteByte(uint8_t data) {
       sdaHigh();
     else
       sdaLow();
-    delayMicroseconds(3);
+    delayMicroseconds(6);
     sclHigh();
     i2cDelay();
     sclLow();
-    delayMicroseconds(3);
+    delayMicroseconds(6);
   }
   sdaHigh();
-  delayMicroseconds(3);
+  delayMicroseconds(6);
   sclHigh();
   i2cDelay();
   bool ack = (digitalRead(sda_pin) == LOW);
   sclLow();
-  delayMicroseconds(3);
+  delayMicroseconds(6);
   return ack;
 }
 
@@ -165,23 +175,23 @@ uint8_t swI2cReadByte(bool ack) {
   sdaHigh();
   uint8_t data = 0;
   for (int i = 7; i >= 0; i--) {
-    delayMicroseconds(3);
+    delayMicroseconds(6);
     sclHigh();
     i2cDelay();
     if (digitalRead(sda_pin) == HIGH)
       data |= (1 << i);
     sclLow();
-    delayMicroseconds(3);
+    delayMicroseconds(6);
   }
   if (ack)
     sdaLow();
   else
     sdaHigh();
-  delayMicroseconds(3);
+  delayMicroseconds(6);
   sclHigh();
   i2cDelay();
   sclLow();
-  delayMicroseconds(3);
+  delayMicroseconds(6);
   sdaHigh();
   return data;
 }
@@ -204,7 +214,7 @@ bool mpuWriteReg(int addr, uint8_t reg, uint8_t val) {
   return true;
 }
 
-bool mpuReadBytes(int addr, uint8_t startReg, uint8_t *buf, int len) {
+bool mpuReadBytesOnce(int addr, uint8_t startReg, uint8_t *buf, int len) {
   swI2cStart();
   if (!swI2cWriteByte((addr << 1) | 0)) {
     swI2cStop();
@@ -226,49 +236,94 @@ bool mpuReadBytes(int addr, uint8_t startReg, uint8_t *buf, int len) {
   return true;
 }
 
+bool mpuReadBytes(int addr, uint8_t startReg, uint8_t *buf, int len) {
+  if (mpuReadBytesOnce(addr, startReg, buf, len)) {
+    return true;
+  }
+  swI2cBusRecover();
+  delayMicroseconds(50);
+  return mpuReadBytesOnce(addr, startReg, buf, len);
+}
+
 bool initAndConfigMPU(int sda, int scl, int addr) {
+  int prevSda = sda_pin;
+  int prevScl = scl_pin;
   sda_pin = sda;
   scl_pin = scl;
   swI2cBusRecover();
 
-  if (!mpuWriteReg(addr, 0x6B, 0x00))
+  if (!mpuWriteReg(addr, 0x6B, 0x00)) {
+    sda_pin = prevSda;
+    scl_pin = prevScl;
     return false;
+  }
   delay(5);
 
   uint8_t who = 0;
-  if (!mpuReadBytes(addr, 0x75, &who, 1))
+  if (!mpuReadBytes(addr, 0x75, &who, 1) || who == 0x00 || who == 0xFF) {
+    sda_pin = prevSda;
+    scl_pin = prevScl;
     return false;
-  if (who == 0x00 || who == 0xFF)
-    return false;
+  }
 
   mpuWriteReg(addr, 0x6C, 0x00);
 
-  // Thang đo ±8g (4096 LSB/g)
-  mpuWriteReg(addr, 0x1C, 0x10);
-  uint8_t reg1C = 0;
-  if (mpuReadBytes(addr, 0x1C, &reg1C, 1) && ((reg1C & 0x18) == 0x10)) {
-    accel_lsb_per_g = 4096.0;
-  } else {
-    accel_lsb_per_g = 16384.0;
+  // Ghi & xác minh thang đo ±8g (4096 LSB/g); không tụt nhầm về 16384 nếu đọc
+  // I2C lỗi
+  bool accelConfigured = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    mpuWriteReg(addr, 0x1C, 0x10);
+    delay(2);
+    uint8_t reg1C = 0;
+    if (mpuReadBytes(addr, 0x1C, &reg1C, 1)) {
+      if ((reg1C & 0x18) == 0x10) {
+        accel_lsb_per_g = 4096.0;
+        accelConfigured = true;
+        break;
+      } else if ((reg1C & 0x18) == 0x00 && attempt == 2) {
+        accel_lsb_per_g = 16384.0;
+        accelConfigured = true;
+      }
+    }
+  }
+  if (!accelConfigured) {
+    sda_pin = prevSda;
+    scl_pin = prevScl;
+    return false;
   }
 
-  // Thang đo ±500 deg/s (65.5 LSB/deg/s)
-  mpuWriteReg(addr, 0x1B, 0x08);
-  uint8_t reg1B = 0;
-  if (mpuReadBytes(addr, 0x1B, &reg1B, 1) && ((reg1B & 0x18) == 0x08)) {
-    gyro_lsb_per_deg = 65.5;
-  } else {
-    gyro_lsb_per_deg = 131.0;
+  // Ghi & xác minh thang đo ±500 deg/s (65.5 LSB/deg/s)
+  bool gyroConfigured = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    mpuWriteReg(addr, 0x1B, 0x08);
+    delay(2);
+    uint8_t reg1B = 0;
+    if (mpuReadBytes(addr, 0x1B, &reg1B, 1)) {
+      if ((reg1B & 0x18) == 0x08) {
+        gyro_lsb_per_deg = 65.5;
+        gyroConfigured = true;
+        break;
+      } else if ((reg1B & 0x18) == 0x00 && attempt == 2) {
+        gyro_lsb_per_deg = 131.0;
+        gyroConfigured = true;
+      }
+    }
+  }
+  if (!gyroConfigured) {
+    sda_pin = prevSda;
+    scl_pin = prevScl;
+    return false;
   }
 
   mpu_addr = addr;
   mpu_connected = true;
-  Serial.printf(">>> [MPU6050 OK] (SDA:D%d, SCL:D%d, Addr:0x%02X, WHO_AM_I:0x%02X)\n",
-                sda_pin, scl_pin, mpu_addr, who);
+  Serial.printf(">>> [MPU6050 OK] (SDA:D%d, SCL:D%d, Addr:0x%02X, "
+                "WHO_AM_I:0x%02X, LSB=%.0f)\n",
+                sda_pin, scl_pin, mpu_addr, who, accel_lsb_per_g);
   return true;
 }
 
-bool autoDetectMPU() {
+bool reinitPrimaryMPU() {
   int addrs[2] = {0x68, 0x69};
   int primaryPairs[2][2] = {{22, 21}, {21, 22}};
   for (int p = 0; p < 2; p++) {
@@ -278,15 +333,25 @@ bool autoDetectMPU() {
       }
     }
   }
+  return false;
+}
 
+bool autoDetectMPU() {
+  if (reinitPrimaryMPU()) {
+    return true;
+  }
+
+  int addrs[2] = {0x68, 0x69};
   int candidatePins[] = {22, 21, 23, 19, 18, 5, 15, 25, 26, 27, 32, 33};
   int numPins = sizeof(candidatePins) / sizeof(candidatePins[0]);
   for (int i = 0; i < numPins; i++) {
     for (int j = 0; j < numPins; j++) {
-      if (i == j) continue;
+      if (i == j)
+        continue;
       int sda = candidatePins[i];
       int scl = candidatePins[j];
-      if ((sda == 22 && scl == 21) || (sda == 21 && scl == 22)) continue;
+      if ((sda == 22 && scl == 21) || (sda == 21 && scl == 22))
+        continue;
       for (int a = 0; a < 2; a++) {
         if (initAndConfigMPU(sda, scl, addrs[a])) {
           return true;
@@ -307,7 +372,8 @@ void batCoiBuzzer() {
   fall_trigger_time = millis();
   recovery_count = 0;
   current_stable_status = "TE NGA NGUY HIEM";
-  Serial.println("\n🚨 [CẢNH BÁO] PHÁT HIỆN TÉ NGÃ! Kích hoạt còi báo động tại chỗ!");
+  Serial.println(
+      "\n🚨 [CẢNH BÁO] PHÁT HIỆN TÉ NGÃ! Kích hoạt còi báo động tại chỗ!");
 }
 
 void tatCoiBuzzer() {
@@ -328,7 +394,8 @@ void capNhatCoiBuzzer() {
     return;
   }
 
-  unsigned long interval = (current_time - fall_trigger_time <= 1200) ? 70 : 110;
+  unsigned long interval =
+      (current_time - fall_trigger_time <= 1200) ? 70 : 110;
   if (current_time - last_buzzer_tick >= interval) {
     last_buzzer_tick = current_time;
     buzzer_output_state = !buzzer_output_state;
@@ -337,117 +404,289 @@ void capNhatCoiBuzzer() {
   }
 }
 
-// ================= GIAO TIẾP LOCAL MQTT TỚI SERVER & CỔNG BIÊN =================
-void mqttCallback(char* topic, byte* payload, unsigned int length) {
-  String msg = "";
-  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
-  Serial.println(">>> [MQTT Nhan] Topic: " + String(topic) + " | Noi dung: " + msg);
+// ================= GIAO TIẾP KHÔNG DÂY ESP-NOW (ESP PHỤ -> ESP CHÍNH)
+// =================
+bool upsertEspNowPeer(const uint8_t *mac, uint8_t ch) {
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = ch;
+  peerInfo.ifidx = WIFI_IF_STA;
+  peerInfo.encrypt = false;
+  if (esp_now_is_peer_exist(mac)) {
+    return (esp_now_mod_peer(&peerInfo) == ESP_OK);
+  }
+  return (esp_now_add_peer(&peerInfo) == ESP_OK);
+}
 
-  // Lắng nghe lệnh tắt còi từ Y tá (Web PC hoặc Trạm đầu giường)
-  if (strcmp(topic, MQTT_TOPIC_CMD) == 0) {
-    if (msg.indexOf("BUZZER_OFF") >= 0) {
-      is_fallen = false;
-      fall_pending_sync = false;
-      tatCoiBuzzer();
-      current_stable_status = "DUNG / NGOI YEN";
-      Serial.println("🔇 [Lệnh Y tá] Đã tắt còi báo động từ xa!");
-    }
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 0)
+void onEspNowSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
+  (void)tx_info;
+  lastTxOk = (status == ESP_NOW_SEND_SUCCESS);
+  lastTxCallbackDone = true;
+}
+#else
+void onEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  (void)mac_addr;
+  lastTxOk = (status == ESP_NOW_SEND_SUCCESS);
+  lastTxCallbackDone = true;
+}
+#endif
+
+void handleEspNowPacket(const uint8_t *srcMac, const uint8_t *incomingData,
+                        int len) {
+  if (!srcMac || !incomingData || len != (int)sizeof(EspNowPacket))
+    return;
+  EspNowPacket pkt;
+  memcpy(&pkt, incomingData, sizeof(EspNowPacket));
+  if (pkt.magic != ESPNOW_MAGIC)
+    return;
+
+  portENTER_CRITICAL(&espnowMux);
+  if (pkt.type == MSG_DISCOVER_ACK) {
+    memcpy(discoveredMac, srcMac, 6);
+    discoveredChannel =
+        (pkt.channel >= 1 && pkt.channel <= 13) ? pkt.channel : 1;
+    gotDiscoverAck = true;
+  } else if (pkt.type == MSG_MASTER_ACK) {
+    lastAckedSeq = pkt.seq;
+    gotMasterAck = true;
+  } else if (pkt.type == MSG_MASTER_CMD) {
+    strncpy(pendingMasterCmd, pkt.detail, sizeof(pendingMasterCmd) - 1);
+    pendingMasterCmd[sizeof(pendingMasterCmd) - 1] = '\0';
+    gotMasterCmd = true;
+  }
+  portEXIT_CRITICAL(&espnowMux);
+}
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData,
+                  int len) {
+  handleEspNowPacket(info ? info->src_addr : nullptr, incomingData, len);
+}
+#else
+void onEspNowRecv(const uint8_t *srcMac, const uint8_t *incomingData, int len) {
+  handleEspNowPacket(srcMac, incomingData, len);
+}
+#endif
+
+void sendFallAlertToMaster(bool isFall) {
+  if (!masterPaired)
+    return;
+
+  EspNowPacket pkt = {};
+  pkt.magic = ESPNOW_MAGIC;
+  pkt.type = MSG_BELT_TELEMETRY;
+  pkt.channel = masterChannel;
+  if (isFall) {
+    if (pendingFallSeq == 0)
+      pendingFallSeq = ++txSeq;
+    pkt.seq = pendingFallSeq;
+    lastFallRetryMs = millis();
+  } else {
+    pkt.seq = ++txSeq;
+  }
+  pkt.is_fallen = isFall ? 1 : 0;
+  pkt.buzzer_on = buzzer_output_state ? 1 : 0;
+  pkt.impact_g = (live_total_a / 9.80665f);
+  pkt.tilt_angle = live_tilt_angle;
+  pkt.ai_score = ai_te_nga;
+  strncpy(pkt.state_desc, current_stable_status.c_str(),
+          sizeof(pkt.state_desc) - 1);
+
+  esp_err_t res = esp_now_send(masterMac, (const uint8_t *)&pkt, sizeof(pkt));
+  if (res != ESP_OK) {
+    consecutiveSendFails++;
+  } else if (isFall) {
+    Serial.printf(
+        "📡 [ESP-NOW Đai Lưng -> ESP Chính] Đã gửi CẢNH BÁO TÉ NGÃ (seq=%u)\n",
+        pkt.seq);
   }
 }
 
-void sendFallAlertToMQTT(bool isFall) {
-  if (!mqttClient.connected()) return;
-
-  float impact = (live_total_a / 9.80665);
-  String payload = "{";
-  payload += "\"gateway_id\":\"BELT_NODE_WIRELESS\",";
-  payload += "\"status\":\"" + String(isFall ? "FALL_DETECTED" : "SAFE") + "\",";
-  payload += "\"impact_g\":" + String(impact, 2) + ",";
-  payload += "\"tilt_angle\":" + String(live_tilt_angle, 1) + ",";
-  payload += "\"ai_score\":" + String(ai_te_nga, 2) + ",";
-  payload += "\"state_desc\":\"" + current_stable_status + "\",";
-  payload += "\"buzzer\":" + String(buzzer_output_state ? "true" : "false");
-  payload += "}";
-
-  if (mqttClient.publish(MQTT_TOPIC_FALL, payload.c_str())) {
-    if (isFall) fall_pending_sync = false;
-    Serial.println("📡 [MQTT Đai Lưng] Đã đẩy dữ liệu về PC Y tá:");
-    Serial.println(payload);
-  }
-}
-
-void publishBeltHealth(const char *status, const char *errCode, const char *detail, bool force) {
-  if (!mqttClient.connected()) return;
-  if (!force && millis() - last_health_report < 10000) return;
+void publishBeltHealth(const char *status, const char *errCode,
+                       const char *detail, bool force) {
+  if (!masterPaired)
+    return;
+  if (!force && millis() - last_health_report < 10000)
+    return;
   last_health_report = millis();
-  String payload = "{\"node\":\"BELT_NODE\",\"status\":\"";
-  payload += status;
-  payload += "\",\"error_code\":\"";
-  payload += errCode;
-  payload += "\",\"detail\":\"";
-  payload += detail;
-  payload += "\"}";
-  mqttClient.publish(MQTT_TOPIC_HEALTH, payload.c_str());
+
+  EspNowPacket pkt = {};
+  pkt.magic = ESPNOW_MAGIC;
+  pkt.type = MSG_BELT_HEALTH;
+  pkt.channel = masterChannel;
+  pkt.seq = ++txSeq;
+  strncpy(pkt.state_desc, status, sizeof(pkt.state_desc) - 1);
+  strncpy(pkt.error_code, errCode, sizeof(pkt.error_code) - 1);
+  strncpy(pkt.detail, detail, sizeof(pkt.detail) - 1);
+  esp_now_send(masterMac, (const uint8_t *)&pkt, sizeof(pkt));
 }
 
-void reconnectMQTT() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  static unsigned long lastReconnect = 0;
-  if (millis() - lastReconnect > 5000) {
-    lastReconnect = millis();
-    String clientId = "ESP32_Belt_" + String(random(0xffff), HEX);
-    if (mqttClient.connect(clientId.c_str())) {
-      Serial.println("✅ [MQTT] Đai lưng đã kết nối Local Broker trên PC Y tá!");
-      mqttClient.subscribe(MQTT_TOPIC_CMD);
+bool scanForMasterChannel() {
+  lastRescanAttempt = millis();
+  Serial.println("🔍 [ESP-NOW] Đang dò kênh & ghép nối với ESP chính (Mạch đầu "
+                 "giường)...");
+
+  EspNowPacket req = {};
+  req.magic = ESPNOW_MAGIC;
+  req.type = MSG_DISCOVER_REQ;
+  req.seq = ++txSeq;
+
+  for (uint8_t ch = 1; ch <= 13; ch++) {
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+    upsertEspNowPeer(BROADCAST_MAC, ch);
+
+    portENTER_CRITICAL(&espnowMux);
+    gotDiscoverAck = false;
+    portEXIT_CRITICAL(&espnowMux);
+
+    esp_now_send(BROADCAST_MAC, (const uint8_t *)&req, sizeof(req));
+
+    unsigned long t0 = millis();
+    bool secondPingSent = false;
+    while (millis() - t0 < 80) {
+      capNhatCoiBuzzer();
+      if (gotDiscoverAck)
+        break;
+      if (!secondPingSent && (millis() - t0 >= 35)) {
+        secondPingSent = true;
+        esp_now_send(BROADCAST_MAC, (const uint8_t *)&req, sizeof(req));
+      }
+      delay(3);
+    }
+
+    if (gotDiscoverAck) {
+      uint8_t foundMac[6];
+      uint8_t foundCh;
+      portENTER_CRITICAL(&espnowMux);
+      memcpy(foundMac, discoveredMac, 6);
+      foundCh = discoveredChannel;
+      gotDiscoverAck = false;
+      portEXIT_CRITICAL(&espnowMux);
+
+      masterChannel = (foundCh >= 1 && foundCh <= 13) ? foundCh : ch;
+      memcpy(masterMac, foundMac, 6);
+      esp_wifi_set_promiscuous(true);
+      esp_wifi_set_channel(masterChannel, WIFI_SECOND_CHAN_NONE);
+      esp_wifi_set_promiscuous(false);
+      upsertEspNowPeer(masterMac, masterChannel);
+      masterPaired = true;
+      consecutiveSendFails = 0;
+
+      Serial.printf("✅ [ESP-NOW] Đã ghép nối ESP chính tại kênh %u | MAC: "
+                    "%02X:%02X:%02X:%02X:%02X:%02X\n",
+                    masterChannel, masterMac[0], masterMac[1], masterMac[2],
+                    masterMac[3], masterMac[4], masterMac[5]);
+
       if (mpu_connected) {
-        publishBeltHealth("OK", "NONE", "MPU6050 san sang", true);
+        publishBeltHealth("OK", "NONE", "MPU6050 san sang (ESP-NOW)", true);
         last_reported_mpu_ok = true;
       } else {
-        publishBeltHealth("ERROR", "MPU6050_DISCONNECTED", "Khong tim thay cam bien MPU6050", true);
+        publishBeltHealth("ERROR", "MPU6050_DISCONNECTED",
+                          "Khong tim thay cam bien MPU6050", true);
         last_reported_mpu_ok = false;
       }
       if (fall_pending_sync && is_fallen) {
-        sendFallAlertToMQTT(true);
+        sendFallAlertToMaster(true);
+      }
+      return true;
+    }
+  }
+
+  Serial.println("⚠️ [ESP-NOW] Chưa thấy ESP chính. Đai đeo vẫn giám sát nội bộ "
+                 "và tự dò lại sau 3s.");
+  return false;
+}
+
+void initEspNowSlave() {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+                                         WIFI_PROTOCOL_11N);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("❌ [ESP-NOW] Lỗi khởi tạo ESP-NOW!");
+    return;
+  }
+  esp_now_register_send_cb(onEspNowSent);
+  esp_now_register_recv_cb(onEspNowRecv);
+  Serial.print("📶 [ESP-NOW] MAC Đai lưng (ESP phụ): ");
+  Serial.println(WiFi.macAddress());
+  scanForMasterChannel();
+}
+
+void serviceEspNowSlave() {
+  if (lastTxCallbackDone) {
+    bool ok = lastTxOk;
+    lastTxCallbackDone = false;
+    if (ok) {
+      consecutiveSendFails = 0;
+    } else if (masterPaired) {
+      consecutiveSendFails++;
+      if (consecutiveSendFails >= 8) {
+        masterPaired = false;
+        consecutiveSendFails = 0;
+        Serial.println(
+            "🔄 [ESP-NOW] Mất liên lạc ESP chính, chuẩn bị dò lại kênh...");
       }
     }
   }
-}
 
-// ================= KẾT NỐI WI-FI LAN NỘI BỘ =================
-void connectWiFi() {
-  Serial.println(">>> [WIFI] Dang ket noi Wi-Fi LAN Hotspot: " + String(WIFI_STA_SSID));
-  WiFi.disconnect(true);
-  delay(100);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
-  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-  WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
-  WiFi.persistent(false);
-  WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
-
-  int retries = 0;
-  while (WiFi.status() != WL_CONNECTED && retries < 25) {
-    delay(400);
-    Serial.print(".");
-    retries++;
+  if (gotMasterAck) {
+    uint16_t ackSeq;
+    portENTER_CRITICAL(&espnowMux);
+    ackSeq = lastAckedSeq;
+    gotMasterAck = false;
+    portEXIT_CRITICAL(&espnowMux);
+    consecutiveSendFails = 0;
+    if (fall_pending_sync && ackSeq == pendingFallSeq) {
+      fall_pending_sync = false;
+      pendingFallSeq = 0;
+      Serial.printf(
+          "✅ [ESP-NOW] ESP chính đã xác nhận nhận cảnh báo té ngã (seq=%u)\n",
+          ackSeq);
+    }
   }
-  Serial.println();
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("✅ [WIFI OK] Đai lưng đã kết nối! IP: %s\n", WiFi.localIP().toString().c_str());
-  } else {
-    Serial.println("⚠️ [WIFI] Chưa kết nối được Wi-Fi. Chạy chế độ nội bộ MPU6050, tự kết nối lại sau.");
+  if (gotMasterCmd) {
+    char cmdBuf[24];
+    portENTER_CRITICAL(&espnowMux);
+    strncpy(cmdBuf, pendingMasterCmd, sizeof(cmdBuf) - 1);
+    cmdBuf[sizeof(cmdBuf) - 1] = '\0';
+    gotMasterCmd = false;
+    portEXIT_CRITICAL(&espnowMux);
+
+    Serial.printf(">>> [ESP-NOW Nhận lệnh từ ESP chính]: %s\n", cmdBuf);
+    if (strstr(cmdBuf, "BUZZER_OFF") != nullptr) {
+      is_fallen = false;
+      fall_pending_sync = false;
+      pendingFallSeq = 0;
+      ai_te_nga = 0.0;
+      peak_acc = 0.0;
+      peak_gyro = 0.0;
+      tatCoiBuzzer();
+      current_stable_status = "DUNG / NGOI YEN";
+      Serial.println(
+          "🔇 [Lệnh Bác sĩ qua ESP chính] Đã tắt còi báo động từ xa!");
+      sendFallAlertToMaster(false);
+    } else if (strstr(cmdBuf, "BUZZER_ON") != nullptr) {
+      batCoiBuzzer();
+    }
   }
-}
 
-void maintainWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  static unsigned long lastWifiRetry = 0;
-  if (millis() - lastWifiRetry >= 10000) {
-    lastWifiRetry = millis();
-    WiFi.disconnect();
-    WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
+  if (!masterPaired && (millis() - lastRescanAttempt >= 3000)) {
+    scanForMasterChannel();
+  }
+
+  if (masterPaired && fall_pending_sync && is_fallen &&
+      (millis() - lastFallRetryMs >= 250)) {
+    sendFallAlertToMaster(true);
   }
 }
 
@@ -455,9 +694,12 @@ void maintainWiFi() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=======================================================");
-  Serial.println("   KHỞI ĐỘNG ĐAI LƯNG IoT BÁO NGÃ (LOCAL MQTT EDITION) ");
-  Serial.println("=======================================================");
+  Serial.println(
+      "\n=============================================================");
+  Serial.println(
+      "  KHỞI ĐỘNG ĐAI LƯNG IoT (ESP PHỤ -> ESP-NOW -> ESP CHÍNH)  ");
+  Serial.println(
+      "=============================================================");
 
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
@@ -468,34 +710,33 @@ void setup() {
   autoDetectMPU();
 
   // Bíp 1 tiếng ngắn báo phần cứng sẵn sàng
-  digitalWrite(BUZZER_PIN, HIGH); delay(80); digitalWrite(BUZZER_PIN, LOW);
-  for (int i = 0; i < HIST_SIZE; i++) a_hist[i] = 9.8;
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(80);
+  digitalWrite(BUZZER_PIN, LOW);
+  for (int i = 0; i < HIST_SIZE; i++)
+    a_hist[i] = 9.8;
 
-  // 3. Kết nối Wi-Fi LAN & cấu hình Local MQTT
-  connectWiFi();
-  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
-  mqttClient.setCallback(mqttCallback);
+  // 2. Khởi tạo ESP-NOW và tự động ghép nối ESP chính (Mạch đầu giường)
+  initEspNowSlave();
 
-  Serial.println("✅ Đai lưng IoT đã sẵn sàng giám sát!");
+  Serial.println("✅ Đai lưng IoT (ESP phụ) đã sẵn sàng giám sát!");
 }
 
 // ================= LOOP =================
 void loop() {
-  // 1. Duy trì kết nối Wi-Fi & MQTT
-  maintainWiFi();
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!mqttClient.connected()) reconnectMQTT();
-    mqttClient.loop();
-  }
+  // 1. Xử lý ACK, lệnh tắt còi và tự dò lại ESP chính qua ESP-NOW
+  serviceEspNowSlave();
 
-  // 2. Tự phục hồi MPU6050 nếu mất kết nối
+  // 2. Tự phục hồi nhanh trên cặp chân chính (22/21) nếu MPU6050 bị treo I2C
   if (!mpu_connected) {
-    publishBeltHealth("ERROR", "MPU6050_DISCONNECTED", "Mat ket noi / treo bus I2C cam bien MPU6050", last_reported_mpu_ok);
+    publishBeltHealth("ERROR", "MPU6050_DISCONNECTED",
+                      "Mat ket noi / treo bus I2C cam bien MPU6050",
+                      last_reported_mpu_ok);
     last_reported_mpu_ok = false;
     static unsigned long last_scan = 0;
-    if (millis() - last_scan >= 1000) {
+    if (millis() - last_scan >= 500) {
       last_scan = millis();
-      if (autoDetectMPU()) {
+      if (reinitPrimaryMPU()) {
         publishBeltHealth("OK", "NONE", "MPU6050 da phuc hoi ket noi", true);
         last_reported_mpu_ok = true;
       }
@@ -508,14 +749,15 @@ void loop() {
   uint8_t raw_buf[14];
   if (!mpuReadBytes(mpu_addr, 0x3B, raw_buf, 14)) {
     i2c_fail_count++;
-    if (i2c_fail_count >= 5) {
+    if (i2c_fail_count >= 8) {
       i2c_fail_count = 0;
       mpu_connected = false;
-      publishBeltHealth("ERROR", "MPU6050_I2C_FAIL", "Loi doc thanh ghi I2C MPU6050 5 lan lien tiep", true);
+      publishBeltHealth("ERROR", "MPU6050_I2C_FAIL",
+                        "Loi doc thanh ghi I2C MPU6050 8 lan lien tiep", true);
       last_reported_mpu_ok = false;
     }
     capNhatCoiBuzzer();
-    delay(20);
+    delay(15);
     return;
   }
 
@@ -524,14 +766,17 @@ void loop() {
   int16_t raw_ax = (int16_t)((raw_buf[0] << 8) | raw_buf[1]);
   int16_t raw_ay = (int16_t)((raw_buf[2] << 8) | raw_buf[3]);
   int16_t raw_az = (int16_t)((raw_buf[4] << 8) | raw_buf[5]);
+  int16_t raw_temp = (int16_t)((raw_buf[6] << 8) | raw_buf[7]);
   int16_t raw_gx = (int16_t)((raw_buf[8] << 8) | raw_buf[9]);
   int16_t raw_gy = (int16_t)((raw_buf[10] << 8) | raw_buf[11]);
   int16_t raw_gz = (int16_t)((raw_buf[12] << 8) | raw_buf[13]);
 
-  if (raw_ax == 0 && raw_ay == 0 && raw_az == 0 && raw_gx == 0 && raw_gy == 0 && raw_gz == 0) {
+  if ((raw_ax == 0 && raw_ay == 0 && raw_az == 0 && raw_gx == 0 &&
+       raw_gy == 0 && raw_gz == 0) ||
+      raw_temp == -1) {
     initAndConfigMPU(sda_pin, scl_pin, mpu_addr);
     capNhatCoiBuzzer();
-    delay(20);
+    delay(15);
     return;
   }
 
@@ -545,33 +790,55 @@ void loop() {
   float total_a = sqrt(ax * ax + ay * ay + az * az);
   float total_g = sqrt(gx * gx + gy * gy + gz * gz);
 
-  // Lọc bỏ mẫu nhiễu I2C bất thường (ví dụ mẫu 0.14G = 1.37 m/s2 do sụt bit I2C)
+  // Lọc bỏ mẫu nhiễu I2C bất thường (ví dụ mẫu 0.14G = 1.37 m/s2 do sụt bit
+  // I2C)
   if (total_a < 3.5 || total_a > 78.0 || total_g > 1500.0) {
     consecutive_noise_samples++;
     if (consecutive_noise_samples == 15) {
-      publishBeltHealth("WARNING", "MPU6050_NOISE", "Nhieu du lieu I2C bat thuong tu MPU6050", true);
+      publishBeltHealth("WARNING", "MPU6050_NOISE",
+                        "Nhieu du lieu I2C bat thuong tu MPU6050", true);
     }
     capNhatCoiBuzzer();
     delay(5);
     return;
   }
   consecutive_noise_samples = 0;
-  publishBeltHealth("OK", "NONE", "MPU6050 hoat dong binh thuong", !last_reported_mpu_ok);
+  publishBeltHealth("OK", "NONE", "MPU6050 hoat dong binh thuong",
+                    !last_reported_mpu_ok);
   last_reported_mpu_ok = true;
+
+  // Sau khi ESP chính đã xác nhận nhận cảnh báo và còi tại chỗ đã ngừng (6s),
+  // tự mở khóa cờ is_fallen trên đai để tránh kẹt chết khi rớt gói BUZZER_OFF
+  // hoặc restart server (Web vẫn giữ cảnh báo đỏ + camera + bounding box cho
+  // tới khi Bác sĩ bấm Tắt còi)
+  if (is_fallen && !fall_pending_sync &&
+      (millis() - fall_trigger_time >= 6000)) {
+    is_fallen = false;
+    peak_acc = 0.0;
+    peak_gyro = 0.0;
+    tatCoiBuzzer();
+    current_stable_status = "DUNG / NGOI YEN";
+    Serial.println("🔓 [Đai lưng] Đã mở khóa sẵn sàng phát hiện cú té tiếp "
+                   "theo (Web vẫn giữ cảnh báo tới khi tắt còi).");
+  }
 
   live_total_a = total_a;
 
   // Tính toán góc nghiêng Euler (Tilt angle so với phương thẳng đứng)
   if (total_a > 0.1) {
     float cos_tilt = abs(az) / total_a;
-    if (cos_tilt > 1.0) cos_tilt = 1.0;
+    if (cos_tilt > 1.0)
+      cos_tilt = 1.0;
     live_tilt_angle = acos(cos_tilt) * 57.2958; // Ra độ
   }
 
-  if (total_a > peak_acc) peak_acc = total_a;
-  if (total_g > peak_gyro) peak_gyro = total_g;
+  if (total_a > peak_acc)
+    peak_acc = total_a;
+  if (total_g > peak_gyro)
+    peak_gyro = total_g;
   float max_horiz = max(abs(ax), abs(ay));
-  if (max_horiz > peak_lateral_acc) peak_lateral_acc = max_horiz;
+  if (max_horiz > peak_lateral_acc)
+    peak_lateral_acc = max_horiz;
 
   a_hist[hist_idx] = total_a;
   hist_idx = (hist_idx + 1) % HIST_SIZE;
@@ -592,7 +859,8 @@ void loop() {
     sample_count = 0;
 
     float sum = 0.0;
-    for (int i = 0; i < HIST_SIZE; i++) sum += a_hist[i];
+    for (int i = 0; i < HIST_SIZE; i++)
+      sum += a_hist[i];
     float mean = sum / (float)HIST_SIZE;
     float variance = 0.0;
     for (int i = 0; i < HIST_SIZE; i++) {
@@ -604,13 +872,13 @@ void loop() {
 
     // Bộ lọc ngưỡng vật lý kết hợp TinyML
     bool physics_fall = (peak_acc > 26.0 || peak_gyro > 280.0);
-    bool ai_assisted_fall = (ai_te_nga >= ai_threshold_cfg && peak_acc > 22.5 && peak_gyro > 140.0);
+    bool ai_assisted_fall =
+        (ai_te_nga >= ai_threshold_cfg && peak_acc > 22.5 && peak_gyro > 140.0);
 
     if (physics_fall || ai_assisted_fall) {
       if (!is_fallen) {
         batCoiBuzzer();
-        // BẮN NGAY TỨC THÌ CẢNH BÁO TÉ NGÃ LÊN PC Y TÁ & TRẠM GIƯỜNG QUA MQTT
-        sendFallAlertToMQTT(true);
+        sendFallAlertToMaster(true);
       }
     }
 
@@ -624,14 +892,16 @@ void loop() {
 
       if (std_dev >= 0.42) {
         walk_score += 3;
-        if (rest_score > 0) rest_score -= 3;
+        if (rest_score > 0)
+          rest_score -= 3;
         if (walk_score >= 12) {
           current_stable_status = "DANG DI BO";
           walk_score = 12;
         }
       } else {
         rest_score += 2;
-        if (walk_score > 0) walk_score -= 2;
+        if (walk_score > 0)
+          walk_score -= 2;
         if (rest_score >= 14) {
           current_stable_status = "DUNG / NGOI YEN";
           rest_score = 14;
@@ -640,23 +910,27 @@ void loop() {
       display_status = current_stable_status;
     }
 
-    // In nhịp tim hệ thống định kỳ ra Serial & đẩy MQTT ngay khi đổi trạng thái (Đứng/Ngồi <-> Đi bộ)
+    // In nhịp tim hệ thống định kỳ ra Serial & đẩy MQTT ngay khi đổi trạng thái
+    // (Đứng/Ngồi <-> Đi bộ)
     bool status_changed = (display_status != last_status);
     if (status_changed || millis() - last_heartbeat_time >= 2000) {
       last_status = display_status;
       last_heartbeat_time = millis();
 
-      Serial.printf("Trạng thái: [ %s ] | Gia tốc: %.1f m/s2 | Góc nghiêng: %.1f deg | AI Ngã: %.2f\n",
-                    display_status.c_str(), total_a, live_tilt_angle, ai_te_nga);
+      Serial.printf("Trạng thái: [ %s ] | Gia tốc: %.1f m/s2 | Góc nghiêng: "
+                    "%.1f deg | AI Ngã: %.2f\n",
+                    display_status.c_str(), total_a, live_tilt_angle,
+                    ai_te_nga);
     }
 
-    // Đồng bộ về Web Y tá ngay lập tức khi đổi trạng thái vận động, hoặc định kỳ mỗi 0.8 giây
+    // Đồng bộ về ESP chính (Trạm đầu giường) qua ESP-NOW khi đổi trạng thái
+    // hoặc mỗi 0.8 giây
     if ((status_changed && !is_fallen) || millis() - last_mqtt_sync >= 800) {
       last_mqtt_sync = millis();
       if (fall_pending_sync && is_fallen) {
-        sendFallAlertToMQTT(true);
+        sendFallAlertToMaster(true);
       } else if (!is_fallen) {
-        sendFallAlertToMQTT(false);
+        sendFallAlertToMaster(false);
       }
     }
 
@@ -668,7 +942,8 @@ void loop() {
   // Chạy suy luận AI TinyML khi đủ 50 mẫu (1 giây)
   if (feature_ix >= EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) {
     signal_t signal;
-    numpy::signal_from_buffer(features, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
+    numpy::signal_from_buffer(features, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE,
+                              &signal);
 
     ei_impulse_result_t result = {0};
     EI_IMPULSE_ERROR r = run_classifier(&signal, &result, false);
@@ -685,6 +960,5 @@ void loop() {
   }
 
   capNhatCoiBuzzer();
-  delay(20);
+  delay(17);
 }
-

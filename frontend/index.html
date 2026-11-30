@@ -1170,7 +1170,7 @@
             fetchDoctorStatus();
             fetchDoctorHistory();
             pollTimerIds.push(setInterval(updateRealtimeClocks, 1000));
-            pollTimerIds.push(setInterval(fetchDoctorStatus, 500));
+            pollTimerIds.push(setInterval(fetchDoctorStatus, 250));
             pollTimerIds.push(setInterval(fetchDoctorHistory, 3000));
         } else if (user.role === 'FAMILY') {
             updateRealtimeClocks();
@@ -1312,7 +1312,7 @@
         if (canvas) canvas.classList.remove('hidden');
         if (!yoloPollTimerId) {
             fetchYoloDetections();
-            yoloPollTimerId = setInterval(fetchYoloDetections, 150);
+            yoloPollTimerId = setInterval(fetchYoloDetections, 100);
         }
     }
 
@@ -1532,6 +1532,14 @@
 
     async function controlBuzzer(cmd) {
         try {
+            if (cmd === 'BUZZER_OFF') {
+                // Nếu trước đó không mở Live thủ công thì tự tắt luôn Camera; ngược lại chỉ tắt khung YOLO
+                if (!doctorManualLive) {
+                    stopDoctorCameraStream();
+                } else {
+                    stopYoloPoll();
+                }
+            }
             await apiFetch('/api/actuator/buzzer', {
                 method: 'POST',
                 body: JSON.stringify({ command: cmd })
